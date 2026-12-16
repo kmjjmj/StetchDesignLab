@@ -67,6 +67,9 @@ MCP 서버는 `~/Documents/figma-bridge/mcp_server.py` 이고 Python 표준 라�
 
 업데이트가 받아지는 저장소는 **설정 → 업데이트** 에서 바꿀 수 있습니다. (기본값 `kmjjmj/StetchDesignLab`)
 
+> **주의**: 앱 안 업데이트 버튼은 `Contents/Resources` 안의 파일만 교체합니다.
+> 실행 진입점(`Contents/MacOS/StetchFigmaStudio`)이 바뀐 버전은 Release 의 zip 으로 **.app 을 통째로 교체**해야 합니다. (v1.2.1 이 해당)
+
 ## 실행 안정화 (v1.2.1)
 
 - 3056 포트에 남아 있던 **좀비·구버전 서버**(`ui.html 을 찾을 수 없습니다`)를 앱이 켜질 때 자동으로 정리하고 현재 앱 서버를 새로 띄웁니다.
@@ -77,6 +80,7 @@ MCP 서버는 `~/Documents/figma-bridge/mcp_server.py` 이고 Python 표준 라�
 
 1. 이 저장소의 `version.json` 에서 `version` 을 올리고 `notes` 에 변경 내용을 적습니다.
 2. `ui.html`, `app_server.py`, `window.js`, `version.json`, 그리고 `bridge/mcp_server.py`, `bridge/AGENTS.md` 를 `main` 브랜치 루트에 올립니다.
+   **실행 진입점(`StetchFigmaStudio`)을 고쳤다면** 앱 내 업데이트로는 적용되지 않으니 Release zip 으로 .app 교체를 안내합니다.
 3. 앱 zip 을 새로 만들었다면 Releases 에 `stetch-figma-studio-mac.zip` 으로 첨부합니다.
 
 ## 구성
@@ -104,7 +108,7 @@ bridge/               자동 업데이트로 함께 배포되는 브리지 파�
 |---|---|
 | 앱이 열리지 않음 | `~/.stetch-figma-studio/app.log` 확인. python3 가 없으면 `xcode-select --install` |
 | `ui.html 을 찾을 수 없습니다` | v1.2.1 은 3056 포트의 좀비 서버를 자동으로 정리합니다. 계속되면 `pkill -f app_server.py` 후 재실행 |
-| "응용 프로그램이 응답하지 않음" | v1.2.1 에서 해결(런처가 JXA 창으로 exec 교체). 구버전은 업데이트 후 완전히 종료하고 재실행 |
+| "응용 프로그램이 응답하지 않음" | v1.2.1 은 런처가 바뀌는 업데이트입니다. Release 의 zip 으로 .app 을 교체해야 적용됩니다 |
 | "확인되지 않은 개발자" | 앱을 우클릭 → 열기 |
 | 터미널이 안 열림 | 시스템 설정 → 개인정보 보호 및 보안 → 자동화 에서 터미널 제어를 허용 |
 | 릴레이가 안 뜸 | `~/.stetch-figma-studio/relay.log` 확인 |
