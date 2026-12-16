@@ -1,10 +1,17 @@
 // Stetch Figma Studio — macOS 자체 네이티브 창 (WKWebView)
 // macOS 내장 osascript -l JavaScript (JXA) 로 실행된다. Xcode CLT·외부 패키지 불필요.
 //
-// 사용: osascript -l JavaScript window.js "http://127.0.0.1:3056/" "/path/StetchFigmaStudio.icns"
+// 사용: osascript -l JavaScript window.js "http://127.0.0.1:3056/" "/path/StetchFigmaStudio.icns" "/path/server.pid"
+//   argv[0] = 앱 URL, argv[1] = 아이콘 경로(선택), argv[2] = 이 창이 띄운 서버 PID 파일(선택)
+//
+// 설계 원칙
+//  * 런처(StetchFigmaStudio)가 exec 로 이 스크립트에 프로세스를 넘기므로, 이 프로세스가 곧 앱이다.
+//  * 창을 띄우지 못하면 브라우저로 대신 열고 조용히 끝낸다(런처로 돌아갈 수 없기 때문).
+//  * 단계(stage)마다 로그를 남겨, 실패 시 app.log 에서 어느 호출에서 깨졌는지 바로 알 수 있게 한다.
+//  * 부가 기능(파일 선택 창·외부 링크 처리·메뉴)은 실패해도 창 자체는 반드시 뜨게 분리한다.
 
-ObjC.import('Cocoa');
-ObjC.import('WebKit');
+// 주의: 최상위에서 ObjC.import 를 실패시키면 로그 한 줄 없이 죽는다.
+//       import 는 run() 안에서 단계별로 try/catch 와 함께 수행한다.
 
 var STETCH_WINDOW_TITLE = 'Stetch Figma Studio';
 var STETCH_DEFAULT_URL = 'http://127.0.0.1:3056/';
@@ -15,6 +22,164 @@ var STETCH_MIN_HEIGHT = 600;
 
 // 델리게이트·창·웹뷰가 실행 중 수거되지 않도록 붙잡아 둔다.
 var STETCH_KEEP = {};
+// 지금 어느 단계인지 — 오류 로그에 함께 남긴다.
+var STETCH_STAGE = 'init';
+
+function stetchLog(message) {
+  try {
+    console.log('[window.js][' + STETCH_STAGE + '] ' + message);
+  } catch (e) {
+    // 로그를 못 남겨도 창은 떠야 한다.
+  }
+}
+
+function stetchStage(name, note) {
+  STETCH_STAGE = name;
+  stetchLog('단계 ' + name + (note ? ' — ' + note : ''));
+}
+
+function stetchDescribeError(err) {
+  var parts = [];
+  try {
+    if (err === null || err === undefined) return 'unknown';
+    if (typeof err === 'string') return err;
+  } catch (e0) {
+    return 'unknown';
+  }
+  try { if (err.name) parts.push('name=' + err.name); } catch (e1) {}
+  try { if (err.message) parts.push('message=' + err.message); } catch (e2) {}
+  try { if (err.line !== undefined && err.line !== null) parts.push('line=' + err.line); } catch (e3) {}
+  try { if (err.column !== undefined && err.column !== null) parts.push('column=' + err.column); } catch (e4) {}
+  try { if (err.stack) parts.push('stack=' + String(err.stack).replace(/\s*\n\s*/g, ' | ')); } catch (e5) {}
+  if (!parts.length) {
+    try { parts.push(String(err)); } catch (e6) { parts.push('unknown'); }
+  }
+  return parts.join(' / ');
+}
+
+function stetchLogError(where, err) {
+  stetchLog('오류 [' + where + '] ' + stetchDescribeError(err));
+}
+
+// ---------------------------------------------------------------- 파일 · HTTP
+
+function stetchRemoveFile(path) {
+  if (!path) return;
+  try {
+    if ($.NSFileManager.defaultManager.fileExistsAtPath(path)) {
+      $.NSFileManager.defaultManager.removeItemAtPathError(path, null);
+    }
+  } catch (e) {
+    stetchLog('PID 파일 삭제 생략(' + path + '): ' + stetchDescribeError(e));
+  }
+}
+
+function stetchReadTextFile(path) {
+  if (!path) return '';
+  try {
+    var text = $.NSString.stringWithContentsOfFileEncodingError(path, $.NSUTF8StringEncoding, null);
+    if (text && !text.isNil) return String(text.js);
+  } catch (e) {
+    stetchLog('파일 읽기 실패(' + path + '): ' + stetchDescribeError(e));
+  }
+  return '';
+}
+
+// http://127.0.0.1:3056/ → http://127.0.0.1:3056
+function stetchServerOrigin(url) {
+  try {
+    var text = String(url || '');
+    var schemeAt = text.indexOf('://');
+    var rest = schemeAt >= 0 ? text.substring(schemeAt + 3) : text;
+    var slashAt = rest.indexOf('/');
+    if (slashAt >= 0) rest = rest.substring(0, slashAt);
+    return (schemeAt >= 0 ? text.substring(0, schemeAt + 3) : 'http://') + rest;
+  } catch (e) {
+    return 'http://127.0.0.1:3056';
+  }
+}
+
+// 동기 HTTP 요청 (최대 2초). 실패하면 null.
+// JXA 에서 블록(completionHandler) 인자 전달은 환경에 따라 실패하므로,
+// NSURLConnection 동기 호출(블록 없음)을 기본으로 쓴다.
+function stetchHttp(method, url, bodyText) {
+  var nsurl = null;
+  try {
+    nsurl = $.NSURL.URLWithString(url);
+  } catch (e0) {
+    stetchLog('URL 생성 실패(' + url + '): ' + stetchDescribeError(e0));
+    return null;
+  }
+  if (!nsurl) return null;
+
+  var payload = bodyText || (method === 'POST' ? '{}' : '');
+  var data = null;
+
+  try {
+    var request = $.NSMutableURLRequest.requestWithURL(nsurl);
+    if (request) {
+      try { request.setHTTPMethod(method); } catch (e1) {}
+      try { request.setTimeoutInterval(2.0); } catch (e2) {}
+      if (payload) {
+        try { request.setValueForHTTPHeaderField('application/json', 'Content-Type'); } catch (e3) {}
+        try { request.setHTTPBody($(payload).dataUsingEncoding($.NSUTF8StringEncoding)); } catch (e4) {}
+      }
+      data = $.NSURLConnection.sendSynchronousRequestReturningResponseError(request, null, null);
+    }
+  } catch (e5) {
+    stetchLog('동기 요청 실패 ' + method + ' ' + url + ': ' + stetchDescribeError(e5));
+    data = null;
+  }
+
+  // GET 은 단순 로드로 한 번 더 시도 (블록·연결 API 모두 막힌 경우 대비)
+  if (!data && method === 'GET') {
+    try {
+      data = $.NSData.dataWithContentsOfURL(nsurl);
+    } catch (e6) {
+      data = null;
+    }
+  }
+
+  if (!data) return null;
+  try {
+    if (data.isNil || data.length === 0) return null;
+    var text = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
+    if (!text || text.isNil) return null;
+    var raw = String(text.js);
+    if (!raw) return null;
+    try {
+      return JSON.parse(raw);
+    } catch (e7) {
+      return { body: raw };
+    }
+  } catch (e8) {
+    stetchLog('응답 해석 실패: ' + stetchDescribeError(e8));
+    return null;
+  }
+}
+
+// 이 창이 띄운 서버라면 종료를 요청한다(다른 창이 띄운 서버는 건드리지 않는다).
+function stetchStopOwnServer(url, pidFile) {
+  if (!pidFile) return;
+  try {
+    if (!$.NSFileManager.defaultManager.fileExistsAtPath(pidFile)) return;
+  } catch (e) {
+    return;
+  }
+  var origin = stetchServerOrigin(url);
+  var expected = (stetchReadTextFile(pidFile) || '').replace(/[^0-9]/g, '');
+  var ping = stetchHttp('GET', origin + '/api/ping');
+  if (expected && ping && ping.pid !== undefined && String(ping.pid) !== expected) {
+    stetchLog('서버 pid 불일치(' + ping.pid + ' ≠ ' + expected + ') — 종료 요청 생략');
+    stetchRemoveFile(pidFile);
+    return;
+  }
+  stetchLog('백엔드 서버 종료 요청 (pid=' + (expected || '?') + ')');
+  stetchHttp('POST', origin + '/api/shutdown', '{}');
+  stetchRemoveFile(pidFile);
+}
+
+// ---------------------------------------------------------------- 네이티브 창 구성
 
 function stetchRegisterDelegate(name, methods) {
   try {
@@ -24,13 +189,13 @@ function stetchRegisterDelegate(name, methods) {
       methods: methods
     });
   } catch (err) {
-    console.log('delegate 등록 실패 (' + name + '): ' + err);
+    stetchLog('delegate 클래스 등록 실패 (' + name + '): ' + stetchDescribeError(err));
     return null;
   }
   try {
     return $[name].alloc.init;
   } catch (err2) {
-    console.log('delegate 생성 실패 (' + name + '): ' + err2);
+    stetchLog('delegate 생성 실패 (' + name + '): ' + stetchDescribeError(err2));
     return null;
   }
 }
@@ -141,7 +306,7 @@ function stetchAttachFilePicker(webView) {
           try {
             okResponse = $.NSModalResponseOK;
           } catch (e0) {}
-          if (okResponse === undefined) okResponse = 1;
+          if (okResponse === undefined || okResponse === null) okResponse = 1;
           if (response === okResponse) selected = panel.URLs;
         } catch (e) {
           selected = null;
@@ -155,12 +320,12 @@ function stetchAttachFilePicker(webView) {
       webView.setUIDelegate(uiDelegate);
       STETCH_KEEP.uiDelegate = uiDelegate;
     } catch (e) {
-      console.log('파일 선택 델리게이트 연결 생략: ' + e);
+      stetchLog('파일 선택 델리게이트 연결 생략: ' + stetchDescribeError(e));
     }
   }
 }
 
-function stetchBuildWindow(app) {
+function stetchBuildWindow() {
   var styleMask = $.NSWindowStyleMaskTitled | $.NSWindowStyleMaskClosable |
                   $.NSWindowStyleMaskMiniaturizable | $.NSWindowStyleMaskResizable;
   var window = $.NSWindow.alloc.initWithContentRectStyleMaskBackingDefer(
@@ -175,56 +340,156 @@ function stetchBuildWindow(app) {
   return window;
 }
 
-function run(argv) {
-  var url = (argv && argv.length > 0 && argv[0]) ? String(argv[0]) : STETCH_DEFAULT_URL;
-  var iconPath = (argv && argv.length > 1 && argv[1]) ? String(argv[1]) : '';
-
-  var app = $.NSApplication.sharedApplication;
-  try {
-    app.setActivationPolicy($.NSApplicationActivationPolicyRegular);
-  } catch (e) {
-    console.log('activation policy 설정 생략: ' + e);
-  }
-
-  // Dock 아이콘 — 번들에 들어 있는 앱 아이콘(.icns)을 쓴다.
-  if (iconPath) {
-    try {
-      var icon = $.NSImage.alloc.initWithContentsOfFile(iconPath);
-      if (icon) app.setApplicationIconImage(icon);
-    } catch (e) {
-      console.log('아이콘 설정 생략: ' + e);
-    }
-  }
-
-  var mainMenu = stetchBuildMenu(app);
-  var window = stetchBuildWindow(app);
-
-  // WKWebView 설정
+function stetchBuildWebView(url) {
   var config = $.WKWebViewConfiguration.alloc.init;
   try {
     stetchAttachLinkScript(config);
   } catch (e) {
-    console.log('외부 링크 스크립트 설정 생략: ' + e);
+    stetchLog('외부 링크 스크립트 설정 생략: ' + stetchDescribeError(e));
   }
-
   var webView = $.WKWebView.alloc.initWithFrameConfiguration(
     $.NSMakeRect(0, 0, STETCH_INITIAL_WIDTH, STETCH_INITIAL_HEIGHT), config);
+  if (!webView) throw new Error('WKWebView 생성 실패');
   webView.setAutoresizingMask($.NSViewWidthSizable | $.NSViewHeightSizable);
   try {
     webView.setAllowsBackForwardNavigationGestures(true);
-  } catch (e) {}
-  window.contentView.addSubview(webView);
+  } catch (e1) {}
+  return webView;
+}
 
-  stetchAttachFilePicker(webView);
+// ---------------------------------------------------------------- 폴백
 
-  // 창 닫기(⌘W 포함) → 앱 종료. ⌘Q 는 Application 메뉴의 terminate: 가 처리한다.
-  var windowDelegate = stetchRegisterDelegate('StetchWindowDelegate', {
+function stetchBrowserFallback(url, pidFile, reason) {
+  stetchLog('네이티브 창을 열 수 없어 브라우저로 엽니다 (사유: ' + reason + ')');
+  try {
+    var nsurl = $.NSURL.URLWithString(url);
+    if (nsurl) $.NSWorkspace.sharedWorkspace.openURL(nsurl);
+  } catch (e) {
+    stetchLog('브라우저 열기 실패: ' + stetchDescribeError(e));
+  }
+  // 브라우저가 화면을 쓰는 동안에는 서버를 살려 둔다 → PID 파일은 넘기지 않는다.
+  stetchRemoveFile(pidFile);
+  return 0;
+}
+
+// ---------------------------------------------------------------- 실행
+
+function run(argv) {
+  var url = (argv && argv.length > 0 && argv[0]) ? String(argv[0]) : STETCH_DEFAULT_URL;
+  var iconPath = (argv && argv.length > 1 && argv[1]) ? String(argv[1]) : '';
+  var pidFile = (argv && argv.length > 2 && argv[2]) ? String(argv[2]) : '';
+
+  stetchStage('start', 'url=' + url + ' pid=' + (pidFile || '(없음)'));
+
+  // 1) Cocoa — 여기서 실패하면 이 스크립트로는 아무것도 할 수 없다(런처가 미리 점검한다).
+  stetchStage('import-cocoa');
+  try {
+    ObjC.import('Cocoa');
+    ObjC.import('Foundation');
+  } catch (errImport) {
+    stetchLogError('ObjC.import', errImport);
+    throw new Error('Objective-C 브리지를 불러오지 못했습니다: ' + stetchDescribeError(errImport));
+  }
+
+  // WebKit 은 웹뷰를 만들 때 따로 불러온다.
+  var app;
+  try {
+    app = $.NSApplication.sharedApplication;
+    if (!app) throw new Error('NSApplication.sharedApplication 이 nil');
+  } catch (err) {
+    stetchLogError('NSApplication', err);
+    return stetchBrowserFallback(url, pidFile, 'nsapplication');
+  }
+
+  // 2) Dock 에 일반 앱으로 표시 + 실행 준비(finishLaunching)를 먼저 끝낸다.
+  stetchStage('activation-policy');
+  try {
+    app.setActivationPolicy(0); // 0 = NSApplicationActivationPolicyRegular
+  } catch (err2) {
+    stetchLogError('setActivationPolicy', err2);
+    try {
+      app.setActivationPolicy($.NSApplicationActivationPolicyRegular);
+    } catch (err3) {
+      stetchLogError('setActivationPolicy(fallback)', err3);
+    }
+  }
+
+  stetchStage('finish-launching');
+  try {
+    app.finishLaunching;
+  } catch (err4) {
+    stetchLogError('finishLaunching', err4);
+  }
+
+  // 3) Dock 아이콘
+  if (iconPath) {
+    stetchStage('icon');
+    try {
+      var icon = $.NSImage.alloc.initWithContentsOfFile(iconPath);
+      if (icon && !icon.isNil) app.setApplicationIconImage(icon);
+    } catch (err5) {
+      stetchLogError('아이콘', err5);
+    }
+  }
+
+  // 4) 메뉴 (실패해도 창은 뜬다)
+  stetchStage('menu');
+  try {
+    STETCH_KEEP.menu = stetchBuildMenu(app);
+  } catch (err6) {
+    stetchLogError('메뉴', err6);
+  }
+
+  // 5) 창
+  stetchStage('window');
+  var window;
+  try {
+    window = stetchBuildWindow();
+    if (!window) throw new Error('NSWindow 생성 실패');
+  } catch (err7) {
+    stetchLogError('NSWindow', err7);
+    return stetchBrowserFallback(url, pidFile, 'nswindow');
+  }
+
+  // 6) 웹뷰 (WebKit 로드 실패도 여기서 잡는다)
+  stetchStage('webview');
+  var webView;
+  try {
+    ObjC.import('WebKit');
+    webView = stetchBuildWebView(url);
+    window.contentView.addSubview(webView);
+  } catch (err8) {
+    stetchLogError('WKWebView', err8);
+    return stetchBrowserFallback(url, pidFile, 'wkwebview');
+  }
+
+  stetchStage('file-picker');
+  try {
+    stetchAttachFilePicker(webView);
+  } catch (err9) {
+    stetchLogError('파일 선택', err9);
+  }
+
+  // 7) 창/앱 델리게이트 — 닫으면 앱 종료 + 이 창이 띄운 서버 정리
+  stetchStage('delegate');
+  var delegate = stetchRegisterDelegate('StetchAppDelegate', {
     'windowWillClose:': {
       types: ['void', ['id']],
       implementation: function (notification) {
+        stetchLog('창 닫힘 — 서버 정리 후 앱 종료');
+        try { stetchStopOwnServer(url, pidFile); } catch (e) {}
+        pidFile = '';
         try {
           $.NSApplication.sharedApplication.terminate(null);
-        } catch (e) {}
+        } catch (e2) {}
+      }
+    },
+    'applicationWillTerminate:': {
+      types: ['void', ['id']],
+      implementation: function (notification) {
+        // ⌘Q 등 창을 닫지 않고 끝나는 경우에도 서버를 남기지 않는다.
+        try { stetchStopOwnServer(url, pidFile); } catch (e) {}
+        pidFile = '';
       }
     },
     'applicationShouldTerminateAfterLastWindowClosed:': {
@@ -234,32 +499,47 @@ function run(argv) {
       }
     }
   });
-  if (windowDelegate) {
-    try { window.setDelegate(windowDelegate); } catch (e) {}
-    try { app.setDelegate(windowDelegate); } catch (e) {}
+  if (delegate) {
+    try { window.setDelegate(delegate); } catch (err10) { stetchLogError('창 델리게이트', err10); }
+    try { app.setDelegate(delegate); } catch (err11) { stetchLogError('앱 델리게이트', err11); }
+    STETCH_KEEP.delegate = delegate;
   }
 
-  var nsURL = $.NSURL.URLWithString(url);
-  if (!nsURL) {
-    throw new Error('invalid url: ' + url);
+  // 8) 화면 로드
+  stetchStage('load');
+  try {
+    var nsURL = $.NSURL.URLWithString(url);
+    if (!nsURL) throw new Error('invalid url: ' + url);
+    webView.loadRequest($.NSURLRequest.requestWithURL(nsURL));
+  } catch (err12) {
+    stetchLogError('loadRequest', err12);
+    return stetchBrowserFallback(url, pidFile, 'load');
   }
-  webView.loadRequest($.NSURLRequest.requestWithURL(nsURL));
 
-  window.makeKeyAndOrderFront(window);
+  // 9) 창 표시 + 앞으로
+  stetchStage('show');
+  try {
+    window.makeKeyAndOrderFront(window);
+  } catch (err13) {
+    stetchLogError('makeKeyAndOrderFront', err13);
+  }
   try {
     app.activateIgnoringOtherApps(true);
-  } catch (e) {
-    try { app.activate; } catch (e2) {}
+  } catch (err14) {
+    try { app.activate; } catch (err15) { stetchLogError('activate', err15); }
   }
 
-  // 실행 중 수거되지 않도록 보관
   STETCH_KEEP.app = app;
   STETCH_KEEP.window = window;
   STETCH_KEEP.webView = webView;
-  STETCH_KEEP.menu = mainMenu;
-  STETCH_KEEP.windowDelegate = windowDelegate;
 
-  console.log('네이티브 창 열기: ' + url);
-  app.run;
+  stetchStage('run', '창 열기 완료');
+  try {
+    app.run;
+  } catch (err16) {
+    stetchLogError('app.run', err16);
+    return stetchBrowserFallback(url, pidFile, 'run');
+  }
+  stetchStage('end', '앱 종료');
   return 0;
 }

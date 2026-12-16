@@ -24,7 +24,7 @@ import sys
 import urllib.error
 import urllib.request
 
-VERSION = "1.2.0"
+VERSION = "1.2.1"
 PROTOCOL_VERSION = "2024-11-05"
 DEFAULT_BRIDGE_URL = "http://127.0.0.1:3055"
 DEFAULT_BRIDGE_TOKEN = "BfZOqjWE0e93rHTN9FA8pbifFYWhKxAZ"

@@ -39,6 +39,14 @@ UI_PATH = os.path.join(RES_DIR, "ui.html")
 VERSION_PATH = os.path.join(RES_DIR, "version.json")
 
 
+def ui_ready():
+    """이 서버가 실제로 화면을 서빙할 수 있는지 — 좀비(사라진 경로) 서버 판별용."""
+    try:
+        return os.path.isfile(UI_PATH) and os.path.getsize(UI_PATH) > 0
+    except OSError:
+        return False
+
+
 def _read_version_info():
     """Contents/Resources/version.json — 앱 버전의 단일 기준."""
     try:
@@ -53,7 +61,7 @@ def _read_version_info():
 
 
 _VERSION_INFO = _read_version_info()
-VERSION = _VERSION_INFO["version"] or "1.2.0"
+VERSION = _VERSION_INFO["version"] or "1.2.1"
 VERSION_NOTES = _VERSION_INFO["notes"]
 DATA_DIR = os.path.join(os.path.expanduser("~"), ".stetch-figma-studio")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
@@ -1499,10 +1507,22 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/favicon.ico":
             return self._send(204, b"", "image/x-icon")
         if path == "/api/ping":
+            # 런처가 "살아 있는 같은 앱 서버"인지 "ui.html 이 사라진 좀비"인지 구별할 수 있게
+            # 화면 파일(ui.html) 존재·RES_DIR 유효성·버전을 함께 돌려준다.
             server = self.server
-            return self._send(200, {"ok": True, "app": APP_NAME, "version": VERSION,
-                                    "pid": os.getpid(),
-                                    "started": getattr(server, "started_label", "")})
+            ready = ui_ready()
+            return self._send(200, {
+                "ok": ready,
+                "app": APP_NAME,
+                "version": VERSION,
+                "pid": os.getpid(),
+                "started": getattr(server, "started_label", ""),
+                "res_dir": RES_DIR,
+                "res_dir_valid": os.path.isdir(RES_DIR),
+                "ui_path": UI_PATH,
+                "ui_exists": ready,
+                "port": PORT,
+            })
         return self._send(404, {"ok": False, "error": "not_found"})
 
     def do_POST(self):
@@ -1646,11 +1666,21 @@ def port_in_use(port):
 
 
 def existing_instance_matches(port):
+    """같은 버전·같은 화면을 서빙하는 살아 있는 인스턴스인지 확인한다.
+
+    구버전 서버나 ui.html 이 사라진 좀비 서버는 False — 호출측(런처)이 정리한다.
+    """
     status, body, err = http_json("GET", "http://%s:%d/api/ping" % (HOST, port),
                                   timeout=2.5)
-    if err or status != 200:
+    if err or status != 200 or not isinstance(body, dict):
         return False
-    return isinstance(body, dict) and body.get("app") == APP_NAME
+    if body.get("app") != APP_NAME:
+        return False
+    if body.get("ok") is not True or body.get("ui_exists") is False:
+        return False
+    if str(body.get("version") or "") != VERSION:
+        return False
+    return True
 
 
 def main(argv=None):
@@ -1668,7 +1698,8 @@ def main(argv=None):
                 print("  창을 다시 엽니다.")
                 open_window(url)
             return 0
-        sys.stderr.write("포트 %d 을(를) 다른 프로그램이 쓰고 있습니다.\n" % PORT)
+        sys.stderr.write("포트 %d 을(를) 다른 프로그램(또는 구버전·좀비 서버)이 쓰고 있습니다.\n" % PORT)
+        sys.stderr.write("앱(Stetch Figma Studio.app)으로 실행하면 기존 서버를 정리하고 새로 띄웁니다.\n")
         return 2
     os.makedirs(DATA_DIR, exist_ok=True)
     if not os.path.exists(CONFIG_PATH):

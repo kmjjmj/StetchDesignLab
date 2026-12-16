@@ -1,4 +1,4 @@
 {
-  "version": "1.2.0",
-  "notes": "Antigravity MCP 서버 및 원클릭 연결 추가"
+  "version": "1.2.1",
+  "notes": "macOS 실행 안정화: 좀비·구버전 서버 자동 정리, 응답 없음(무응답) 해결"
 }
