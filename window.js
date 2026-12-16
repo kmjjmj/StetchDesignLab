@@ -99,62 +99,63 @@ function stetchServerOrigin(url) {
   }
 }
 
-// 동기 HTTP 요청 (최대 2초). 실패하면 null.
-// JXA 에서 블록(completionHandler) 인자 전달은 환경에 따라 실패하므로,
-// NSURLConnection 동기 호출(블록 없음)을 기본으로 쓴다.
-function stetchHttp(method, url, bodyText) {
-  var nsurl = null;
+// 동기 GET — NSData 로 바로 읽는다(블록 인자 없음).
+function stetchHttpGetJson(url) {
   try {
-    nsurl = $.NSURL.URLWithString(url);
-  } catch (e0) {
-    stetchLog('URL 생성 실패(' + url + '): ' + stetchDescribeError(e0));
-    return null;
-  }
-  if (!nsurl) return null;
-
-  var payload = bodyText || (method === 'POST' ? '{}' : '');
-  var data = null;
-
-  try {
-    var request = $.NSMutableURLRequest.requestWithURL(nsurl);
-    if (request) {
-      try { request.setHTTPMethod(method); } catch (e1) {}
-      try { request.setTimeoutInterval(2.0); } catch (e2) {}
-      if (payload) {
-        try { request.setValueForHTTPHeaderField('application/json', 'Content-Type'); } catch (e3) {}
-        try { request.setHTTPBody($(payload).dataUsingEncoding($.NSUTF8StringEncoding)); } catch (e4) {}
-      }
-      data = $.NSURLConnection.sendSynchronousRequestReturningResponseError(request, null, null);
-    }
-  } catch (e5) {
-    stetchLog('동기 요청 실패 ' + method + ' ' + url + ': ' + stetchDescribeError(e5));
-    data = null;
-  }
-
-  // GET 은 단순 로드로 한 번 더 시도 (블록·연결 API 모두 막힌 경우 대비)
-  if (!data && method === 'GET') {
-    try {
-      data = $.NSData.dataWithContentsOfURL(nsurl);
-    } catch (e6) {
-      data = null;
-    }
-  }
-
-  if (!data) return null;
-  try {
-    if (data.isNil || data.length === 0) return null;
+    var nsurl = $.NSURL.URLWithString(url);
+    if (!nsurl) return null;
+    var data = $.NSData.dataWithContentsOfURL(nsurl);
+    if (!data || data.isNil || data.length === 0) return null;
     var text = $.NSString.alloc.initWithDataEncoding(data, $.NSUTF8StringEncoding);
     if (!text || text.isNil) return null;
     var raw = String(text.js);
     if (!raw) return null;
-    try {
-      return JSON.parse(raw);
-    } catch (e7) {
-      return { body: raw };
-    }
-  } catch (e8) {
-    stetchLog('응답 해석 실패: ' + stetchDescribeError(e8));
+    try { return JSON.parse(raw); } catch (e) { return { body: raw }; }
+  } catch (err) {
+    stetchLog('GET 실패 ' + url + ': ' + stetchDescribeError(err));
     return null;
+  }
+}
+
+// 동기 POST — NSURLConnection 동기 호출, 안 되면 curl(NSTask)로 한 번 더 시도한다.
+function stetchHttpPost(url, bodyText) {
+  var payload = bodyText || '{}';
+  // 1) NSURLConnection 동기 요청
+  try {
+    var request = $.NSMutableURLRequest.requestWithURL($.NSURL.URLWithString(url));
+    if (request) {
+      try { request.setHTTPMethod('POST'); } catch (e0) {}
+      try { request.setTimeoutInterval(2.0); } catch (e1) {}
+      try { request.setValueForHTTPHeaderField('application/json', 'Content-Type'); } catch (e2) {}
+      try { request.setHTTPBody($(payload).dataUsingEncoding($.NSUTF8StringEncoding)); } catch (e3) {}
+      var data = $.NSURLConnection.sendSynchronousRequestReturningResponseError(request, null, null);
+      if (data && !data.isNil) return true;
+    }
+  } catch (err) {
+    stetchLog('POST(NSURLConnection) 실패 ' + url + ': ' + stetchDescribeError(err));
+  }
+  // 2) curl 로 재시도 (macOS 기본 curl 사용)
+  try {
+    var task = $.NSTask.alloc.init;
+    task.setLaunchPath('/usr/bin/curl');
+    var args = ['-fsS', '--max-time', '3', '-X', 'POST',
+                '-H', 'Content-Type: application/json',
+                '-d', payload, '-o', '/dev/null', url];
+    try {
+      task.setArguments(args);
+    } catch (e4) {
+      task.setArguments($(args));
+    }
+    try { task.setStandardError($.NSFileHandle.fileHandleWithNullDevice); } catch (e5) {}
+    task.launch;
+    task.waitUntilExit;
+    var status = Number(task.terminationStatus);
+    if (status === 0) return true;
+    stetchLog('POST(curl) 종료코드 ' + status + ' — ' + url);
+    return false;
+  } catch (err2) {
+    stetchLog('POST(curl) 실패 ' + url + ': ' + stetchDescribeError(err2));
+    return false;
   }
 }
 
@@ -168,14 +169,14 @@ function stetchStopOwnServer(url, pidFile) {
   }
   var origin = stetchServerOrigin(url);
   var expected = (stetchReadTextFile(pidFile) || '').replace(/[^0-9]/g, '');
-  var ping = stetchHttp('GET', origin + '/api/ping');
+  var ping = stetchHttpGetJson(origin + '/api/ping');
   if (expected && ping && ping.pid !== undefined && String(ping.pid) !== expected) {
     stetchLog('서버 pid 불일치(' + ping.pid + ' ≠ ' + expected + ') — 종료 요청 생략');
     stetchRemoveFile(pidFile);
     return;
   }
   stetchLog('백엔드 서버 종료 요청 (pid=' + (expected || '?') + ')');
-  stetchHttp('POST', origin + '/api/shutdown', '{}');
+  stetchHttpPost(origin + '/api/shutdown', '{}');
   stetchRemoveFile(pidFile);
 }
 
